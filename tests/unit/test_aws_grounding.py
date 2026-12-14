@@ -376,6 +376,153 @@ def test_placeholder_command_never_reaches_approval(monkeypatch):
     assert captured["slack"]["suggested_commands"] == []
 
 
+def test_slack_alert_clips_oversized_blocks(monkeypatch):
+    """Slack rejects sections >3000 chars / fields >2000 with HTTP 400."""
+    from aws.tools import slack
+
+    captured: dict = {}
+
+    def fake_post(url, payload):
+        captured.update(payload)
+        return True
+
+    monkeypatch.setattr(slack, "_post_to_slack", fake_post)
+
+    huge = "x" * 12000
+    analysis = {
+        "severity": "High",
+        "root_cause": huge,
+        "what_it_means": huge,
+        "how_to_fix": huge,
+        "error_types": ["ResourceNotFoundException"],
+        "confidence": 0.9,
+        "action": "alert_only",
+        "code_analysis": {
+            "diagnosis": huge,
+            "needs_code_change": True,
+            "faulty_file": "handler.py",
+            "code_fix": {"file": "handler.py", "diff": huge, "explanation": huge},
+        },
+    }
+
+    ok = slack.send_log_error_alert(
+        function_name=FUNCTION,
+        log_group=f"/aws/lambda/{FUNCTION}",
+        error_lines=["e" * 5000] * 10,
+        analysis=analysis,
+        approval_id="approval-1",
+        suggested_commands=[_create_table(TABLE)],
+        api_base_url="https://example.test",
+        webhook_url="https://hooks.example.test/services/T/B/X",
+    )
+
+    assert ok is True
+    assert captured["text"]
+    for attachment in captured["attachments"]:
+        # Slack returns 400 "invalid_attachments" when legacy attachment
+        # fields are mixed with `blocks` in the same attachment.
+        assert set(attachment) <= {"color", "fallback", "blocks"}
+        for block in attachment.get("blocks", []):
+            if "text" in block:
+                assert len(block["text"]["text"]) <= 3000
+            for field in block.get("fields", []):
+                assert len(field["text"]) <= 2000
+
+
+def test_slack_alert_includes_approve_reject_buttons(monkeypatch):
+    """Approval alerts must carry interactive buttons, not curl instructions."""
+    from aws.tools import slack
+
+    monkeypatch.setattr(slack, "_SLACK_INTERACTIVE_URL", "https://agent.example.test")
+    monkeypatch.setattr(slack, "_SLACK_SIGNING_SECRET", "test-signing-secret")
+    captured: dict = {}
+
+    def fake_post(url, payload):
+        captured.update(payload)
+        return True
+
+    monkeypatch.setattr(slack, "_post_to_slack", fake_post)
+
+    ok = slack.send_log_error_alert(
+        function_name=FUNCTION,
+        log_group=f"/aws/lambda/{FUNCTION}",
+        error_lines=["ResourceNotFoundException"],
+        analysis={"severity": "High", "root_cause": "table missing"},
+        approval_id="approval-1",
+        suggested_commands=[_create_table(TABLE)],
+        api_base_url="https://agent.example.test",
+        webhook_url="https://hooks.example.test/services/T/B/X",
+    )
+
+    assert ok is True
+    blocks = captured["attachments"][0]["blocks"]
+    actions = [block for block in blocks if block.get("type") == "actions"]
+    assert len(actions) == 1
+
+    elements = actions[0]["elements"]
+    assert [element["action_id"] for element in elements] == [
+        "nexus_approve",
+        "nexus_reject",
+    ]
+    assert all(element["value"] == "approval-1" for element in elements)
+    assert "curl -X POST" not in __import__("json").dumps(blocks)
+
+
+def test_slack_alert_falls_back_to_curl_without_interactive_url(monkeypatch):
+    """Without SLACK_INTERACTIVE_URL, send valid curl instructions."""
+    from aws.tools import slack
+
+    monkeypatch.setattr(slack, "_SLACK_INTERACTIVE_URL", "")
+    monkeypatch.setattr(slack, "_SLACK_SIGNING_SECRET", "")
+    captured: dict = {}
+
+    def fake_post(url, payload):
+        captured.update(payload)
+        return True
+
+    monkeypatch.setattr(slack, "_post_to_slack", fake_post)
+
+    slack.send_log_error_alert(
+        function_name=FUNCTION,
+        log_group=f"/aws/lambda/{FUNCTION}",
+        error_lines=["ResourceNotFoundException"],
+        analysis={"severity": "High", "root_cause": "table missing"},
+        approval_id="approval-1",
+        suggested_commands=[_create_table(TABLE)],
+        api_base_url="https://agent.example.test",
+        webhook_url="https://hooks.example.test/services/T/B/X",
+    )
+
+    blocks = captured["attachments"][0]["blocks"]
+    context = [block for block in blocks if block.get("type") == "context"]
+    assert any("curl -X POST" in element["text"] for block in context for element in block["elements"])
+    assert not any(block.get("type") == "actions" for block in blocks)
+
+
+def test_post_to_slack_logs_slack_error_body(monkeypatch, caplog):
+    """CloudWatch must show Slack's concrete error (e.g. invalid_blocks)."""
+    import io
+    import urllib.error
+
+    from aws.tools import slack
+
+    def boom(*args, **kwargs):
+        raise urllib.error.HTTPError(
+            "https://hooks.example.test",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"ok":false,"error":"invalid_blocks"}'),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", boom)
+
+    with caplog.at_level("ERROR"):
+        assert slack._post_to_slack("https://hooks.example.test", {"text": "hi"}) is False
+
+    assert "invalid_blocks" in caplog.text
+
+
 def test_slack_code_analysis_section_includes_location_and_diff():
     from aws.tools import slack
 

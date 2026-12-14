@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,9 @@ _SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL", "")
 # <SLACK_INTERACTIVE_URL>/slack/interactive.  Mirrors SLACK_INTERACTIVE_URL in
 # nexus/integration/notifier.py — one env var, two notification paths.
 _SLACK_INTERACTIVE_URL = os.getenv("SLACK_INTERACTIVE_URL", "")
+# The agent API verifies clicks with this secret. Buttons are only shown when
+# both are configured; otherwise clicks would fail with 401 invalid_signature.
+_SLACK_SIGNING_SECRET = os.getenv("SLACK_SIGNING_SECRET", "")
 
 
 def send_alert(
@@ -53,9 +57,9 @@ def send_alert(
         "attachments": [
             {
                 "color": color,
-                "title": title,
-                "text": message,
-                "fields": fields or [],
+                "title": _clip_slack(title, 100),
+                "text": _clip_slack(message, 2900),
+                "fields": _clip_fields(fields),
                 "footer": "NEXUS AI DevOps Agent",
                 "ts": _now_ts(),
             }
@@ -136,7 +140,7 @@ def send_approval_request(
                     "NEXUS has diagnosed an incident but confidence is below the auto-execute threshold.\n"
                     "*Please review and take manual action if appropriate.*"
                 ),
-                "fields": fields,
+                "fields": _clip_fields(fields),
                 "footer": "NEXUS AI DevOps Agent | Auto-execute threshold: 85%",
                 "ts": _now_ts(),
             }
@@ -146,18 +150,39 @@ def send_approval_request(
     return _post_to_slack(url, payload)
 
 
-def _approval_buttons_block(approval_id: str) -> dict:
+def _approval_buttons_block(
+    approval_id: str,
+    fallback_base_url: str = "",
+) -> dict:
     """Return a Slack Block Kit ``actions`` block with Approve ✅ / Reject ❌ buttons.
 
-    The buttons POST to ``<SLACK_INTERACTIVE_URL>/slack/interactive`` which is
-    handled by the ``POST /slack/interactive`` endpoint in server.py.
-    When ``SLACK_INTERACTIVE_URL`` is not set the block degrades silently to an
-    empty context block so the rest of the message still renders.
+    Slack delivers button clicks to the app's configured Interactivity
+    Request URL (set it to ``<agent_api_url>/slack/interactive``). That
+    endpoint is implemented in ``src/aws/api/server.py`` and verifies the
+    request with ``SLACK_SIGNING_SECRET`` before executing the commands.
+
+    When ``SLACK_INTERACTIVE_URL`` / ``SLACK_SIGNING_SECRET`` are not set
+    (local/dev without the button endpoint), fall back to curl instructions
+    instead of sending an invalid empty context block.
     """
-    if not _SLACK_INTERACTIVE_URL:
-        return {"type": "context", "elements": [{"type": "mrkdwn", "text": ""}]}
+    if not (_SLACK_INTERACTIVE_URL and _SLACK_SIGNING_SECRET):
+        base = fallback_base_url or "<your-agent-api-url>"
+        return {
+            "type": "context",
+            "elements": [
+                {
+                    "type": "mrkdwn",
+                    "text": _clip_slack(
+                        f"*Approve:* `curl -X POST {base}/approve/{approval_id}`\n"
+                        f"*Reject:* `curl -X POST {base}/reject/{approval_id}`",
+                        2900,
+                    ),
+                }
+            ],
+        }
     return {
         "type": "actions",
+        "block_id": f"nexus_approval_{approval_id}",
         "elements": [
             {
                 "type": "button",
@@ -231,47 +256,55 @@ def send_log_error_alert(
     shown_lines = error_lines[-5:]
     log_block = "\n".join(f"  {line[:200]}" for line in shown_lines)
 
-    # Fact grid — short fields only; RCA lives in its own section below,
-    # mirroring notify_approval_required() on the K8s side.
-    fields = [
-        {"title": "Function",   "value": f"`{function_name}`",   "short": True},
-        {"title": "Log Group",  "value": f"`{log_group}`",       "short": True},
-        {"title": "Severity",   "value": f"{severity}{infra_tag}", "short": True},
-        {"title": "Error Count", "value": str(len(error_lines)), "short": True},
-    ]
-
     rca_text = f"*Class:* {failure_class}\n*Root Cause:* {root_cause}"
     if error_types:
         rca_text += "\n*Error Types:* " + ", ".join(f"`{e}`" for e in error_types)
 
-    sections = [{"type": "section", "text": {"type": "mrkdwn", "text": f"*Root Cause Analysis*\n{rca_text}"}}]
+    # Use Block Kit everywhere and keep each attachment to `color` +
+    # `fallback` + `blocks` only. Mixing legacy attachment fields (title,
+    # fields, pretext, footer, ts) with `blocks` in the same attachment makes
+    # Slack reject the payload with HTTP 400 "invalid_attachments".
+    # Section text is clipped to 2900 chars (Slack limit is 3000) and section
+    # field text to 1900 (Slack limit is 2000).
+    blocks: list[dict] = [
+        {
+            "type": "section",
+            "fields": [
+                {
+                    "type": "mrkdwn",
+                    "text": _clip_slack(f"*Function*\n`{function_name}`", 1900),
+                },
+                {
+                    "type": "mrkdwn",
+                    "text": _clip_slack(f"*Log Group*\n`{log_group}`", 1900),
+                },
+                {
+                    "type": "mrkdwn",
+                    "text": _clip_slack(f"*Severity*\n{severity}{infra_tag}", 1900),
+                },
+                {
+                    "type": "mrkdwn",
+                    "text": f"*Error Count*\n{len(error_lines)}",
+                },
+            ],
+        },
+        _mrkdwn_section(f"*Root Cause Analysis*\n{rca_text}"),
+    ]
     if what_it_means:
-        sections.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Impact*\n{what_it_means}"}})
-    sections.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Recommended Fix*\n{how_to_fix}"}})
+        blocks.append(_mrkdwn_section(f"*Impact*\n{what_it_means}"))
+    blocks.append(_mrkdwn_section(f"*Recommended Fix*\n{how_to_fix}"))
 
     # Code-analysis block — shown when the code-reading agent ran.
     code_analysis = analysis.get("code_analysis")
     if isinstance(code_analysis, dict) and code_analysis:
-        sections.append(_code_analysis_section(code_analysis))
+        blocks.append(_code_analysis_section(code_analysis))
 
-    # Build the Slack attachments
-    attachments = [
-        {
-            "color":   color,
-            "title":   f"ERROR DETECTED in `{function_name}`",
-            "pretext": "NEXUS AI DevOps Agent detected errors in CloudWatch Logs",
-            "fields":  fields,
-            "blocks":  sections,
-            "footer":  "NEXUS Log Monitor | CloudWatch Logs Subscription",
-            "ts":      _now_ts(),
-        },
-        {
-            "color":     "#333333",
-            "title":     f"Raw Log Lines (last {len(shown_lines)} of {len(error_lines)})",
-            "text":      f"```{log_block}```",
-            "mrkdwn_in": ["text"],
-        },
-    ]
+    blocks.append(
+        _mrkdwn_section(
+            f"*Raw Log Lines (last {len(shown_lines)} of {len(error_lines)})*\n"
+            f"```{_clip_slack(log_block, 2500)}```"
+        )
+    )
 
     # Remediation block — appended when an action was attempted
     if remediation_result is not None:
@@ -281,16 +314,13 @@ def send_log_error_alert(
         dry_run  = result.get("dry_run", False)
 
         if not approved:
-            rem_color  = "#FFA500"   # orange — blocked
-            rem_title  = f"Remediation BLOCKED"
+            rem_title  = "Remediation BLOCKED"
             rem_text   = f"*Action:* `{action}` | *Reason:* {remediation_result.get('reason', '')}"
         elif dry_run:
-            rem_color  = "#0099CC"   # blue — dry-run
-            rem_title  = f"Remediation DRY-RUN (no changes made)"
+            rem_title  = "Remediation DRY-RUN (no changes made)"
             rem_text   = f"*Action:* `{action}` | *Confidence:* {confidence:.0%}"
         elif success:
-            rem_color  = "#36a64f"   # green — executed
-            rem_title  = f"Remediation EXECUTED"
+            rem_title  = "Remediation EXECUTED"
             pre  = result.get("pre", {})
             post = result.get("post", {})
             rem_text   = (
@@ -298,98 +328,63 @@ def send_log_error_alert(
                 f"*Before:* `{pre}` → *After:* `{post}`"
             )
         else:
-            rem_color  = "#FF0000"   # red — failed
-            rem_title  = f"Remediation FAILED"
+            rem_title  = "Remediation FAILED"
             rem_text   = (
                 f"*Action:* `{action}` | *Error:* {result.get('error', 'unknown')}"
             )
 
-        attachments.append(
-            {
-                "color": rem_color,
-                "title": rem_title,
-                "text": rem_text,
-                "mrkdwn_in": ["text"],
-            }
-        )
+        blocks.append(_mrkdwn_section(f"*{rem_title}*\n{rem_text}"))
 
     # Approval block — shown when LLM suggested commands pending human review
     if approval_id and suggested_commands:
         cmd_lines = []
         for i, cmd in enumerate(suggested_commands, 1):
-            desc = cmd.get("description", f"Command {i}")
+            desc = _clip_slack(cmd.get("description", f"Command {i}"), 200)
             svc = cmd.get("service", "")
             method = cmd.get("method", "")
             risk = cmd.get("risk", "medium")
             cmd_lines.append(f"{i}. *{desc}* — `{svc}.{method}` _(risk: {risk})_")
 
-        # Plain-text fallback (older clients / when buttons are disabled)
-        base = api_base_url or _SLACK_INTERACTIVE_URL.rstrip("/")
-        approve_cmd = (
-            f"`curl -X POST {base}/approve/{approval_id}`"
-            if base
-            else f"Call `POST /approve/{approval_id}` on your API Gateway URL"
+        blocks.append(
+            _mrkdwn_section(
+                f"*Approval Required — {len(suggested_commands)} command(s) "
+                f"to fix `{function_name}`*\n"
+                "*LLM-suggested fixes (not yet executed):*\n"
+                + "\n".join(cmd_lines)
+                + "\n\nClick *Approve* to run these commands or *Reject* to discard them."
+            )
         )
-        reject_cmd = (
-            f"`curl -X POST {base}/reject/{approval_id}`"
-            if base
-            else f"Call `POST /reject/{approval_id}` to discard"
-        )
-        fallback_text = (
-            f"NEXUS approval required for {len(suggested_commands)} command(s) on `{function_name}`. "
-            f"Approve: {approve_cmd}  Reject: {reject_cmd}"
-        )
-
-        # Build the Block Kit blocks for the interactive message
-        blocks: list[dict] = [
-            {
-                "type": "header",
-                "text": {
-                    "type": "plain_text",
-                    "text": f"🔵 Approval Required — {len(suggested_commands)} command(s)",
-                    "emoji": True,
-                },
-            },
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": (
-                        f"*Function:* `{function_name}`\n"
-                        "*LLM-suggested fixes (not yet executed):*\n"
-                        + "\n".join(cmd_lines)
-                    ),
-                },
-            },
+        blocks.append(
             {
                 "type": "context",
                 "elements": [
                     {
                         "type": "mrkdwn",
-                        "text": f"Approval ID: `{approval_id}` · Expires in 24 h",
+                        "text": _clip_slack(
+                            f"Approval ID: `{approval_id}` · Expires in 24h",
+                            2900,
+                        ),
                     }
                 ],
-            },
-            {"type": "divider"},
-            _approval_buttons_block(approval_id),
-        ]
-
-        attachments.append(
-            {
-                "color": "#0099CC",
-                "title": f"Approval Required — {len(suggested_commands)} command(s) to fix `{function_name}`",
-                "text": (
-                    "*LLM-suggested fixes (not yet executed):*\n"
-                    + "\n".join(cmd_lines)
-                    + f"\n\n*Approve:* {approve_cmd}"
-                    + f"\n*Reject:* {reject_cmd}"
-                    + f"\n\n_Approval ID: `{approval_id}` · Expires in 24h_"
-                ),
-                "mrkdwn_in": ["text"],
             }
         )
+        blocks.append(_approval_buttons_block(approval_id, api_base_url))
 
-    return _post_to_slack(url, {"attachments": attachments})
+    # Top-level text gives Slack a plain fallback and keeps the webhook payload
+    # valid even if a client ignores blocks/attachments.
+    return _post_to_slack(
+        url,
+        {
+            "text": f"ERROR DETECTED in {function_name} — {severity}",
+            "attachments": [
+                {
+                    "color": color,
+                    "fallback": f"ERROR DETECTED in {function_name} — {severity}",
+                    "blocks": blocks,
+                }
+            ],
+        },
+    )
 
 
 def send_approval_result(
@@ -430,8 +425,8 @@ def send_approval_result(
         "attachments": [
             {
                 "color": color,
-                "title": title,
-                "text": "\n".join(lines),
+                "title": _clip_slack(title, 100),
+                "text": _clip_slack("\n".join(lines), 2900),
                 "mrkdwn_in": ["text"],
                 "footer": "NEXUS AI DevOps Agent | Approval Execution",
                 "ts": _now_ts(),
@@ -481,22 +476,50 @@ def _code_analysis_section(code_analysis: dict[str, Any]) -> dict:
     elif code_analysis.get("how_to_fix"):
         lines.append(f"*Fix:* {code_analysis['how_to_fix']}")
 
+    return _mrkdwn_section("\n".join(lines))
+
+
+def _mrkdwn_section(text: str) -> dict:
+    """Build a Slack section block, clipped to Slack's 3000-char text limit."""
     return {
         "type": "section",
-        "text": {"type": "mrkdwn", "text": _clip_slack("\n".join(lines), 2900)},
+        "text": {"type": "mrkdwn", "text": _clip_slack(text, 2900)},
     }
 
 
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
 def _clip_slack(text: str, limit: int) -> str:
-    if len(text) <= limit:
+    """Sanitize control chars and clip to a Slack field/section size limit."""
+    text = _CONTROL_CHARS.sub(" ", str(text))
+    if limit <= 0 or len(text) <= limit:
         return text
+    if limit <= 20:
+        return text[:limit]
     return text[: limit - 20] + "\n… (truncated)"
+
+
+def _clip_fields(fields: list[dict] | None) -> list[dict]:
+    """Clip legacy attachment fields to Slack's 2000-char value limit."""
+    clipped: list[dict] = []
+    for field in fields or []:
+        clipped.append(
+            {
+                "title": _clip_slack(field.get("title", ""), 100),
+                "value": _clip_slack(field.get("value", ""), 1900),
+                "short": bool(field.get("short", False)),
+            }
+        )
+    return clipped
 
 
 def _post_to_slack(url: str, payload: dict) -> bool:
     """POST payload to Slack webhook URL. Returns True on 200."""
+    import urllib.error
+    import urllib.request
+
     try:
-        import urllib.request
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -509,6 +532,21 @@ def _post_to_slack(url: str, payload: dict) -> bool:
             if not ok:
                 logger.warning(f"[Slack] Unexpected status {resp.status}")
             return ok
+    except urllib.error.HTTPError as exc:
+        # Slack puts the concrete reason in the body (e.g. invalid_blocks,
+        # invalid_payload, no_text). Log it so CloudWatch shows what to fix.
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:1000]
+        except Exception:
+            detail = ""
+        logger.error(
+            "[Slack] Failed to send message: HTTP %s %s (payload_bytes=%d) body=%s",
+            exc.code,
+            exc.reason,
+            len(data) if "data" in locals() else 0,
+            detail or "<empty>",
+        )
+        return False
     except Exception as exc:
         logger.error(f"[Slack] Failed to send message: {exc}")
         return False
