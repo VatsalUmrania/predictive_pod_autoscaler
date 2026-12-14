@@ -9,6 +9,7 @@ Endpoints (via API Gateway or direct Lambda invocation):
   POST /fail/oom        → Allocates memory until OOM kill
   POST /fail/error      → Raises an unhandled exception (→ error rate spike)
   POST /fail/throttle   → Writes to DynamoDB rapidly (→ throttle errors)
+  POST /fail/missing-table → Queries the configured table without catching → ResourceNotFoundException
   POST /fail/dlq        → Sends malformed messages to SQS (→ DLQ fill)
   GET  /health          → Returns 200 OK (for health checks)
 
@@ -40,6 +41,7 @@ def handler(event, context):
         "/fail/timeout":   _fail_timeout,
         "/fail/oom":       _fail_oom,
         "/fail/throttle":  _fail_throttle,
+        "/fail/missing-table": _fail_missing_table,
         "/fail/dlq":       _fail_dlq,
     }
 
@@ -101,6 +103,25 @@ def _fail_throttle(event, context):
             print(f"SAMPLE_APP: DynamoDB write failed (expected throttle): {exc}")
 
     return _ok({"writes_attempted": count, "errors": errors})
+
+
+def _fail_missing_table(event, context):
+    """
+    Query the configured DynamoDB table without catching the exception.
+
+    Delete `DYNAMODB_TABLE_NAME` in AWS and invoke this endpoint to reproduce
+    a real ResourceNotFoundException. The log monitor should then propose
+    `dynamodb.create_table` with the EXACT configured table name.
+    """
+    import boto3
+    table_name = os.environ.get("DYNAMODB_TABLE_NAME", "").strip()
+    if not table_name:
+        return _error("DYNAMODB_TABLE_NAME not configured")
+
+    print(f"SAMPLE_APP: Querying missing table '{table_name}'...")
+    region = os.environ.get("DEFAULT_REGION", "us-east-1")
+    dynamodb = boto3.resource("dynamodb", region_name=region)
+    return _ok(dynamodb.Table(table_name).get_item(Key={"pk": "test"}))
 
 
 def _fail_dlq(event, context):

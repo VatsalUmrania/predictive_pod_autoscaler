@@ -44,18 +44,41 @@ resource "aws_iam_role_policy" "log_monitor_policy" {
         Action   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
         Resource = "*"
       },
-      # Execute remediation actions on Lambda functions
+      # Execute remediation actions on Lambda functions + read deployed code
       {
         Effect = "Allow"
         Action = [
           "lambda:UpdateFunctionConfiguration",  # increase_memory, increase_timeout
           "lambda:PutFunctionConcurrency",        # set_concurrency
           "lambda:UpdateAlias",                   # rollback_alias
-          "lambda:GetFunction",
+          "lambda:GetFunction",                   # source code download (Code.Location)
           "lambda:GetFunctionConfiguration",
           "lambda:ListAliases",
         ]
         Resource = "arn:aws:lambda:*:*:function:*"
+      },
+      # Read the live environment inventory so the LLM uses real resource names
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:ListTables",
+          "dynamodb:DescribeTable",
+          "sqs:ListQueues",
+          "sqs:GetQueueAttributes",
+          "iam:GetRole",
+          "iam:GetRolePolicy",
+          "iam:ListRolePolicies",
+          "iam:ListAttachedRolePolicies",
+          "logs:DescribeLogGroups",
+        ]
+        Resource = "*"
+      },
+      # Lambda stores deployment packages in an AWS-managed S3 bucket.
+      # The agent downloads the presigned URL to read the failing source.
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "arn:aws:s3:::awslambda-*/*"
       },
       # Execute remediation actions on SQS (replay_dlq)
       {
@@ -91,8 +114,8 @@ resource "aws_lambda_function" "log_monitor" {
   role             = aws_iam_role.log_monitor_role.arn
   handler          = "aws.log_monitor.handler"   # Different entry point
   runtime          = "python3.12"
-  timeout          = 60     # 1 minute is enough — no verify wait loop
-  memory_size      = 256
+  timeout          = 120    # env inventory + up to two Bedrock calls + code download
+  memory_size      = 512
 
   environment {
     variables = {
@@ -107,6 +130,16 @@ resource "aws_lambda_function" "log_monitor" {
       SLACK_INTERACTIVE_URL    = aws_lambda_function_url.agent_api.function_url
       DEFAULT_REGION           = var.aws_region
       APPROVALS_TABLE_NAME     = aws_dynamodb_table.approvals.name
+
+      # Ground the LLM in real resource names instead of invented placeholders.
+      AGENT_ENVIRONMENT_CONTEXT_ENABLED   = "true"
+      AGENT_ENVIRONMENT_CONTEXT_MAX_CHARS = "8000"
+
+      # Second LLM pass that reads the deployed Lambda source and proposes
+      # either an exact infra fix or a code patch.
+      AGENT_CODE_CONTEXT_ENABLED    = "true"
+      AGENT_CODE_CONTEXT_MAX_FILES  = "6"
+      AGENT_CODE_CONTEXT_MAX_CHARS  = "24000"
     }
   }
 }

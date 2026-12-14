@@ -249,6 +249,11 @@ def send_log_error_alert(
         sections.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Impact*\n{what_it_means}"}})
     sections.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Recommended Fix*\n{how_to_fix}"}})
 
+    # Code-analysis block — shown when the code-reading agent ran.
+    code_analysis = analysis.get("code_analysis")
+    if isinstance(code_analysis, dict) and code_analysis:
+        sections.append(_code_analysis_section(code_analysis))
+
     # Build the Slack attachments
     attachments = [
         {
@@ -437,6 +442,56 @@ def send_approval_result(
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
+
+def _code_analysis_section(code_analysis: dict[str, Any]) -> dict:
+    """Render the code-reading agent's findings as a Slack section block."""
+    diagnosis = str(code_analysis.get("diagnosis") or "").strip()
+    faulty_file = code_analysis.get("faulty_file") or ""
+    faulty_function = code_analysis.get("faulty_function") or ""
+    faulty_lines = code_analysis.get("faulty_lines") or ""
+    needs_code_change = bool(code_analysis.get("needs_code_change"))
+
+    lines = ["*Code Analysis* (deployed source reviewed)"]
+    if diagnosis:
+        lines.append(diagnosis)
+
+    location_parts = []
+    if faulty_file:
+        location_parts.append(f"`{faulty_file}`")
+    if faulty_function:
+        location_parts.append(f"`{faulty_function}()`")
+    if faulty_lines:
+        location_parts.append(f"lines {faulty_lines}")
+    if location_parts:
+        lines.append("*Location:* " + " → ".join(location_parts))
+
+    lines.append("*Code change required:* " + ("yes" if needs_code_change else "no"))
+
+    code_fix = code_analysis.get("code_fix") or {}
+    diff = str(code_fix.get("diff") or "").strip() if isinstance(code_fix, dict) else ""
+    if diff:
+        patch_file = code_fix.get("file") or faulty_file or "source"
+        explanation = str(code_fix.get("explanation") or "").strip()
+        if explanation:
+            lines.append(f"*Why:* {explanation}")
+        lines.append(
+            f"*Proposed patch* (`{patch_file}`) — developer review required before deploy:\n"
+            f"```diff\n{diff}\n```"
+        )
+    elif code_analysis.get("how_to_fix"):
+        lines.append(f"*Fix:* {code_analysis['how_to_fix']}")
+
+    return {
+        "type": "section",
+        "text": {"type": "mrkdwn", "text": _clip_slack("\n".join(lines), 2900)},
+    }
+
+
+def _clip_slack(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 20] + "\n… (truncated)"
+
 
 def _post_to_slack(url: str, payload: dict) -> bool:
     """POST payload to Slack webhook URL. Returns True on 200."""
