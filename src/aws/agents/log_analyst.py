@@ -30,6 +30,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from aws.config import AgentConfig
+from aws.tools.environment_context import render_environment_context
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +69,39 @@ Be SPECIFIC:
 - OOM / MemoryError → Lambda memory_size too low
 - "NoSuchBucket", "ResourceNotFoundException", "TableNotFoundException" → resource doesn't exist or wrong region
 
+## GROUNDING — use the live environment context (highest priority rule)
+The prompt contains a LIVE ENVIRONMENT CONTEXT section captured from AWS at
+analysis time. It lists the actual env var values, DynamoDB tables, SQS queues,
+IAM role, account ID, and region.
+
+- Treat those values as the ONLY valid resource identifiers.
+- Copy names exactly as shown. Do not shorten, rename, or "improve" them.
+- NEVER output identifier-like placeholders: your_table_name,
+  enter_your_table_name, my_table, example_table, table_name_here,
+  replace_me, TODO, <placeholder>, or ${placeholder}. The command validator
+  rejects them.
+- If a required value is not present in the context, omit that command and
+  explain what must be supplied in how_to_fix. An empty suggestion list is
+  better than an invented name.
+
+## Missing DynamoDB table (ResourceNotFoundException / TableNotFoundException)
+The application reads its table name from an environment variable. The exact
+value is in LIVE ENVIRONMENT CONTEXT under "Environment variables" (typically
+`DYNAMODB_TABLE_NAME`, `INCIDENT_TABLE_NAME`, or `APPROVALS_TABLE_NAME`).
+
+1. Identify which table the code is trying to use from the traceback/logs.
+2. Check whether a table with that exact name exists in the DynamoDB inventory.
+3. If it does NOT exist → the fix is `dynamodb.create_table` with `TableName`
+   set to that EXACT env var value, `BillingMode=PAY_PER_REQUEST`, and the key
+   schema the code expects (the sample app uses hash key `pk`).
+4. If it DOES exist → the table is not missing. Look for a region mismatch, a
+   wrong table name in code, or an IAM policy that only grants access to a
+   different table ARN.
+5. Never create a table with a placeholder or a different name — the app will
+   keep reading the configured name and keep failing.
+
 ## Detecting env var / config issues
-You are given the Lambda's current env var KEY NAMES (not values) in the prompt.
+You are given the Lambda's live env var values (secrets redacted) and key names.
 Use this to detect configuration problems:
 
 - If SQS_QUEUE_URL is missing from env vars → the URL was never set → fix: update_function_configuration
@@ -174,7 +206,7 @@ Respond ONLY with valid JSON, no markdown fences:
   "action": "action_name",
   "params": {},
   "confidence": 0.0,
-  "failure_class": "resource_exhaustion | bad_deploy | dependency_failure | config_error | unknown",
+  "failure_class": "resource_exhaustion | bad_deploy | dependency_failure | config_error | code_bug | unknown",
   "suggested_commands": []
 }
 
@@ -197,6 +229,8 @@ def analyze_logs(
     log_lines: list[str],
     region: str = "us-east-1",
     cfg: AgentConfig | None = None,
+    environment: dict[str, Any] | None = None,
+    environment_max_chars: int = 8000,
 ) -> dict[str, Any]:
     """
     Send log lines to Claude via Bedrock for analysis.
@@ -207,12 +241,23 @@ def analyze_logs(
         log_lines:     List of raw log message strings
         region:        AWS region (used for Bedrock client)
         cfg:           AgentConfig (loaded from env if None)
+        environment:   Live snapshot from build_environment_context(). When
+                       provided, real resource names and env var values are
+                       injected into the prompt instead of only key names.
+        environment_max_chars: Prompt budget for the environment block.
 
     Returns:
         Analysis dict: {severity, root_cause, what_it_means, how_to_fix, ...}
     """
     cfg = cfg or AgentConfig.load()
-    user_message = _build_prompt(function_name, log_group, log_lines, region)
+    user_message = _build_prompt(
+        function_name,
+        log_group,
+        log_lines,
+        region,
+        environment=environment,
+        environment_max_chars=environment_max_chars,
+    )
 
     logger.info(f"[LogAnalyst] Analyzing {len(log_lines)} log lines from {log_group}")
 
@@ -265,9 +310,24 @@ def _build_prompt(
     log_group: str,
     log_lines: list[str],
     region: str,
+    environment: dict[str, Any] | None = None,
+    environment_max_chars: int = 8000,
 ) -> str:
-    # Fetch live Lambda metadata so the LLM has real values (role name, env vars, account)
-    lambda_ctx = _get_lambda_context(function_name, region)
+    # Prefer the pre-collected snapshot (one AWS round-trip, full values).
+    # Fall back to a direct Lambda config read when no snapshot was supplied.
+    lambda_ctx = None
+    if environment and environment.get("lambda"):
+        lam = environment["lambda"]
+        lambda_ctx = {
+            "role_name": lam.get("role_name", "unknown"),
+            "role_arn": lam.get("role_arn", "unknown"),
+            "account_id": environment.get("account_id", "unknown"),
+            "timeout": lam.get("timeout_seconds", "?"),
+            "memory": lam.get("memory_mb", "?"),
+            "env_var_names": list((lam.get("env_vars") or {}).keys()),
+        }
+    else:
+        lambda_ctx = _get_lambda_context(function_name, region)
 
     lines = [
         f"## Lambda Function: `{function_name}`",
@@ -286,8 +346,16 @@ def _build_prompt(
         if lambda_ctx.get("env_var_names"):
             lines.append(f"## Env Var Keys: {', '.join(lambda_ctx['env_var_names'])}")
 
+    # Authoritative live inventory — real resource names and env var values.
+    if environment:
+        env_block = render_environment_context(environment, max_chars=environment_max_chars)
+        if env_block:
+            lines += ["", env_block]
+
     # Rule-based pre-detection — inject high-confidence findings so the LLM can't miss them
-    detected = _detect_config_issues(function_name, region, log_lines, lambda_ctx)
+    detected = _detect_config_issues(
+        function_name, region, log_lines, lambda_ctx, environment=environment
+    )
     if detected:
         lines.append("")
         lines.append("## DETECTED CONFIG ISSUES (high confidence, pre-analyzed):")
@@ -321,6 +389,7 @@ def _detect_config_issues(
     region: str,
     log_lines: list[str],
     lambda_ctx: dict[str, Any] | None,
+    environment: dict[str, Any] | None = None,
 ) -> list[str]:
     """
     Rule-based pre-detection of common Lambda configuration problems.
@@ -330,9 +399,10 @@ def _detect_config_issues(
     Runs BEFORE the LLM so findings are deterministic, not guessed.
     """
     findings: list[str] = []
-    if not lambda_ctx:
+    if not lambda_ctx and not environment:
         return findings
 
+    lambda_ctx = lambda_ctx or {}
     env_keys: set[str] = set(lambda_ctx.get("env_var_names", []))
     account_id = lambda_ctx.get("account_id", "unknown")
     role_name  = lambda_ctx.get("role_name", "unknown")
@@ -386,21 +456,90 @@ def _detect_config_issues(
     # ── Rule 4: Timeout near the Lambda timeout setting ───────────────────────
     if "task timed out after" in log_text:
         configured_timeout = lambda_ctx.get("timeout", 0)
+        if isinstance(configured_timeout, int):
+            suggested_timeout = min(configured_timeout * 3, 900)
+        else:
+            suggested_timeout = 60
         findings.append(
             f"TIMEOUT: Lambda timed out. Current timeout is {configured_timeout}s. "
             f"Fix: increase timeout via update_function_configuration "
-            f"(consider {min(configured_timeout * 3, 900)}s)."
+            f"(consider {suggested_timeout}s)."
         )
 
     # ── Rule 5: Memory near limit ─────────────────────────────────────────────
     oom_match = re.search(r"process exited before completing|runtime exited|oom", log_text)
     if oom_match:
         configured_memory = lambda_ctx.get("memory", 0)
+        if isinstance(configured_memory, int):
+            suggested_memory = min(configured_memory * 2, 10240)
+        else:
+            suggested_memory = 512
         findings.append(
             f"OOM: Lambda ran out of memory. Current memory is {configured_memory}MB. "
-            f"Fix: increase MemorySize to {min(configured_memory * 2, 10240)}MB "
+            f"Fix: increase MemorySize to {suggested_memory}MB "
             f"via update_function_configuration."
         )
+
+    # ── Rule 6: DynamoDB table not found — pin the exact configured name ──────
+    # The application reads its table name from an env var. If the table is
+    # missing, the fix must create THAT name, not a guessed placeholder.
+    table_error = (
+        "tablenotfoundexception" in log_text
+        or "cannot do operations on a non-existent table" in log_text
+        or (
+            (
+                "resourcenotfoundexception" in log_text
+                or "requested resource not found" in log_text
+            )
+            and (
+                "table" in log_text
+                or any(
+                    operation in log_text
+                    for operation in (
+                        "putitem",
+                        "getitem",
+                        "updateitem",
+                        "deleteitem",
+                        "query operation",
+                        "scan operation",
+                    )
+                )
+            )
+        )
+    )
+    if table_error and environment:
+        ddb_error = any(
+            "dynamodb" in str(error).lower()
+            for error in (environment.get("errors") or [])
+        )
+        if ddb_error:
+            return findings
+        expected_tables = (environment.get("expected_resources") or {}).get(
+            "dynamodb_tables", []
+        )
+        existing_tables = {
+            table.get("name") for table in (environment.get("dynamodb_tables") or [])
+        }
+        for item in expected_tables:
+            name = item.get("name", "")
+            env_var = item.get("env_var", "?")
+            if not name:
+                continue
+            if name in existing_tables:
+                findings.append(
+                    f"TABLE EXISTS: the function reads `{env_var}` = '{name}', and that "
+                    f"table DOES exist in region '{region}'. The error is therefore not a "
+                    f"missing table — check DEFAULT_REGION and whether the code uses a "
+                    f"different table name. Do NOT create a new table."
+                )
+            else:
+                findings.append(
+                    f"MISSING TABLE: the function reads `{env_var}` = '{name}', which does "
+                    f"NOT exist in region '{region}'. Fix: dynamodb.create_table with "
+                    f"TableName='{name}' (exact), BillingMode='PAY_PER_REQUEST', and the key "
+                    f"schema used by the code (the sample app uses hash key 'pk'). "
+                    f"Never use a placeholder or a different table name."
+                )
 
     return findings
 
@@ -456,8 +595,15 @@ def _parse(raw: str) -> dict[str, Any]:
     data.setdefault("params",        {})
     data.setdefault("failure_class", "unknown")
     data.setdefault("suggested_commands", [])
-    data["confidence"] = max(0.0, min(1.0, float(data.get("confidence", 0.0))))
+    data["confidence"] = max(0.0, min(1.0, _safe_float(data.get("confidence", 0.0))))
     # Ensure suggested_commands is always a list
     if not isinstance(data["suggested_commands"], list):
         data["suggested_commands"] = []
     return data
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0

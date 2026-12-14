@@ -17,6 +17,7 @@ Safety:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import boto3
@@ -110,14 +111,52 @@ BLOCKED_METHODS: frozenset[str] = frozenset(
     }
 )
 
+# ── Placeholder detection ─────────────────────────────────────────────────────
+# LLMs love to emit values like "your_table_name" or "enter_your_table_name"
+# when they lack real context. Those always fail at the AWS API level, so we
+# reject them before an approval is ever created.
+#
+# Patterns are deliberately identifier-shaped (whole tokens) so legitimate
+# resource names and policy JSON are not rejected.
+
+_PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<[^<>]+>"),
+    re.compile(r"\$\{[^}]+\}"),
+    re.compile(r"(?i)\byour[_-][a-z0-9_-]*\b"),
+    re.compile(r"(?i)\benter[_-]?your[a-z0-9_-]*\b"),
+    re.compile(
+        r"(?i)\bmy[_-](?:table|queue|bucket|role|function|topic|lambda|app|account|region)[a-z0-9_-]*\b"
+    ),
+    re.compile(r"(?i)\b(?:table|queue|bucket|role|function|topic)_name_here\b"),
+    re.compile(r"(?i)\bexample[_-](?:table|queue|bucket|role|function|topic)\b"),
+    re.compile(r"(?i)\breplace[_-]?me\b"),
+    re.compile(r"(?i)\b(?:todo|tbd|fixme)\b"),
+    re.compile(r"(?i)\bplaceholder\b"),
+    re.compile(r"(?i)\bxxx+\b"),
+)
+
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
 
-def validate_commands(commands: list[dict[str, Any]]) -> tuple[bool, str]:
+def validate_commands(
+    commands: list[dict[str, Any]],
+    environment: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
     """
-    Validate a list of commands against the allowlist.
+    Validate a list of commands against the allowlist and (optionally) the
+    live environment snapshot.
+
     Called before storing in DynamoDB and again before execution.
+
+    Args:
+        commands:    LLM-generated boto3 command specs.
+        environment: Snapshot from build_environment_context(). When supplied,
+                     resource identifiers are checked against real values:
+                     - create_table must use the app's configured table name
+                     - the table must not already exist
+                     - update_function_configuration must target the right function
+                     - IAM policy changes must target the function's execution role
 
     Returns (is_valid, reason).
     """
@@ -150,20 +189,24 @@ def validate_commands(commands: list[dict[str, Any]]) -> tuple[bool, str]:
                 f"Allowed methods for {service}: {allowed}"
             )
 
-        # Reject placeholder values — LLM sometimes generates <role-name> or <account-id>
-        # instead of real values. These will always cause AWS API errors.
-        # However, for Lambda environment variables, we allow placeholders (like ${VAR_NAME} or <VAR_NAME>)
-        # because we merge and filter them out during execution to keep the existing values.
+        params = cmd.get("params", {}) or {}
+
+        # Reject placeholder values — LLM sometimes generates <role-name>,
+        # your_table_name, or enter_your_table_name instead of real values.
+        # Env-var values get a separate check: ${VAR}/<VAR>/__PRESERVE__ mean
+        # "keep the live value", but word placeholders are rejected.
         import copy
-        params_to_check = copy.deepcopy(cmd.get("params", {}) or {})
+        params_to_check = copy.deepcopy(params)
+        env_vars_to_check: dict[str, Any] = {}
         if (
             isinstance(params_to_check, dict)
             and "Environment" in params_to_check
             and isinstance(params_to_check["Environment"], dict)
             and "Variables" in params_to_check["Environment"]
         ):
-            # Temporarily remove Environment.Variables for validation so placeholders are allowed there
-            params_to_check["Environment"].pop("Variables")
+            popped = params_to_check["Environment"].pop("Variables")
+            if isinstance(popped, dict):
+                env_vars_to_check = popped
 
         placeholders = _find_placeholders(params_to_check)
         if placeholders:
@@ -172,21 +215,45 @@ def validate_commands(commands: list[dict[str, Any]]) -> tuple[bool, str]:
                 f"{placeholders}. Replace with actual AWS resource names/ARNs before executing."
             )
 
+        for env_key, env_value in env_vars_to_check.items():
+            if not isinstance(env_value, str):
+                continue
+            token = env_value.strip()
+            preserve = (
+                token.upper() == "__PRESERVE__"
+                or (token.startswith("${") and token.endswith("}"))
+                or (token.startswith("<") and token.endswith(">"))
+            )
+            if preserve:
+                continue
+            if any(pattern.search(token) for pattern in _PLACEHOLDER_PATTERNS):
+                return False, (
+                    f"Command #{i+1} sets environment variable '{env_key}' to a "
+                    f"placeholder value ({env_value!r}). Use the exact live value or "
+                    f"'__PRESERVE__' to keep the current value."
+                )
+
+        # Ground identifiers against the live environment when available.
+        env_error = _validate_against_environment(service, method, params, environment)
+        if env_error:
+            return False, f"Command #{i+1} ({service}.{method}): {env_error}"
+
     return True, f"{len(commands)} command(s) validated OK"
 
 
 def _find_placeholders(obj: Any, path: str = "") -> list[str]:
     """
-    Recursively scan a params dict for LLM placeholder strings like <role-name> or ${role-name}.
+    Recursively scan a params dict for LLM placeholder values.
+
+    Catches both bracketed forms (<role-name>, ${role-name}) and the
+    word-shaped placeholders models invent when they lack context
+    (your_table_name, enter_your_table_name, example_table, ...).
     Returns a list of dotted paths to any placeholder values found.
     """
-    import re
-    # Match both <placeholder> and ${placeholder} formats
-    _PLACEHOLDER = re.compile(r"<[^\u003e]+>|\$\{[^}]+\}")
     found: list[str] = []
 
     if isinstance(obj, str):
-        if _PLACEHOLDER.search(obj):
+        if any(pattern.search(obj) for pattern in _PLACEHOLDER_PATTERNS):
             found.append(f"{path}=\"{obj}\"")
     elif isinstance(obj, dict):
         for k, v in obj.items():
@@ -197,6 +264,91 @@ def _find_placeholders(obj: Any, path: str = "") -> list[str]:
             found.extend(_find_placeholders(v, f"{path}[{i}]"))
 
     return found
+
+
+def _validate_against_environment(
+    service: str,
+    method: str,
+    params: dict[str, Any],
+    environment: dict[str, Any] | None,
+) -> str | None:
+    """
+    Deterministic grounding checks against the live environment snapshot.
+
+    Returns an error string when the command cannot be correct for this
+    environment, otherwise None. These checks are intentionally narrow:
+    they only fire when the snapshot gives us an unambiguous expectation.
+    """
+    if not environment or not isinstance(params, dict):
+        return None
+
+    if service == "dynamodb" and method == "create_table":
+        table_name = str(params.get("TableName", "")).strip()
+        expected = (environment.get("expected_resources") or {}).get(
+            "dynamodb_tables", []
+        )
+        expected_names = {
+            str(item.get("name")).strip()
+            for item in expected
+            if item.get("name")
+        }
+        existing_names = {
+            str(item.get("name")).strip()
+            for item in (environment.get("dynamodb_tables") or [])
+            if item.get("name")
+        }
+
+        if expected_names and table_name not in expected_names:
+            return (
+                f"create_table TableName '{table_name}' does not match the function's "
+                f"configured table env var(s): {sorted(expected_names)}. The application "
+                f"reads the table name from its environment, so creating a different table "
+                f"will not fix the error. Use the exact configured name."
+            )
+        if table_name in existing_names:
+            return (
+                f"create_table TableName '{table_name}' already exists in this region. "
+                f"Do not recreate it — check DEFAULT_REGION and the table name the code "
+                f"actually uses."
+            )
+        key_attrs = {
+            str(item.get("AttributeName"))
+            for item in (params.get("KeySchema") or [])
+            if isinstance(item, dict) and item.get("AttributeName")
+        }
+        defined_attrs = {
+            str(item.get("AttributeName"))
+            for item in (params.get("AttributeDefinitions") or [])
+            if isinstance(item, dict) and item.get("AttributeName")
+        }
+        if key_attrs and not key_attrs.issubset(defined_attrs):
+            return (
+                "create_table KeySchema references attributes missing from "
+                f"AttributeDefinitions: {sorted(key_attrs - defined_attrs)}."
+            )
+
+    if service == "lambda" and method in (
+        "update_function_configuration",
+        "put_function_concurrency",
+    ):
+        target = str(params.get("FunctionName", "")).strip()
+        expected_function = str(environment.get("function_name", "")).strip()
+        if expected_function and target and target != expected_function:
+            return (
+                f"FunctionName '{target}' is not the failing function "
+                f"'{expected_function}'. Remediate the function the logs came from."
+            )
+
+    if service == "iam" and method in ("put_role_policy", "attach_role_policy"):
+        target_role = str(params.get("RoleName", "")).strip()
+        expected_role = str((environment.get("iam_role") or {}).get("role_name", "")).strip()
+        if expected_role and target_role and target_role != expected_role:
+            return (
+                f"RoleName '{target_role}' is not the function's execution role "
+                f"'{expected_role}'. Update the role the code actually runs as."
+            )
+
+    return None
 
 
 def execute_commands(
@@ -335,6 +487,7 @@ def _merge_lambda_env_vars(client: Any, params: dict[str, Any]) -> dict[str, Any
                     or (v_strip.startswith("<") and v_strip.endswith(">"))
                     or "placeholder" in v_lower
                     or "preserve" in v_lower
+                    or any(pattern.search(v_strip) for pattern in _PLACEHOLDER_PATTERNS)
                 )
                 if is_placeholder:
                     logger.info(f"[AWSExecutor] Ignoring placeholder env var {k}={v} — preserving existing value")

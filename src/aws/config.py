@@ -29,6 +29,11 @@ Optional environment variables:
     AGENT_CONFIDENCE_THRESHOLD  Min confidence for autonomous action (default: 0.85)
     AGENT_DRY_RUN               Set to "true" to skip real AWS actions (default: false)
 
+    AGENT_ENVIRONMENT_CONTEXT_ENABLED   Inject live resource inventory into the
+                                        analysis prompt (default: true)
+    AGENT_CODE_CONTEXT_ENABLED          Read deployed Lambda source for a second
+                                        analysis pass (default: true)
+
     SLACK_WEBHOOK_URL           Slack incoming webhook for notifications
     SLACK_APPROVAL_WEBHOOK      Optional separate webhook for approval requests
 
@@ -82,6 +87,18 @@ class AgentConfig(BaseSettings):
     # ── Verification ─────────────────────────────────────────────────────────
     verify_wait_seconds: int = 120      # wait before post-remediation check
     max_retries: int = 2                # max execute→verify cycles
+
+    # ── Context enrichment ────────────────────────────────────────────────────
+    # Live environment inventory (real table/queue/role names + env var values)
+    # injected into the analysis prompt. Prevents placeholder resource names.
+    environment_context_enabled: bool = True
+    environment_context_max_chars: int = 8000
+
+    # Code-reading pass: fetch the deployed Lambda source and let the LLM map
+    # the traceback to a source line, then propose a patch or infra commands.
+    code_context_enabled: bool = True
+    code_context_max_files: int = 6
+    code_context_max_chars: int = 24000
 
     # ── Notifications ─────────────────────────────────────────────────────────
     slack_webhook_url: str = ""         # Slack incoming webhook URL
